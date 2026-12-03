@@ -44,6 +44,12 @@ export function greetingFor(phone: string, now = new Date()): string {
   return "Buenas noches";
 }
 
+/** Ajusta el saludo inicial al momento real del envío para no mandar "Buenas noches" de día. */
+export function refreshOpenerGreeting(opener: string, phone: string, now = new Date()): string {
+  const g = greetingFor(phone, now);
+  return String(opener ?? "").replace(/^([¡!]?\s*)(Buenos d[ií]as|Buenas tardes|Buenas noches)\b/i, (_m, prefix) => `${prefix}${g}`);
+}
+
 export function resolveAudience(niche?: string | null, name?: string | null, custom?: string | null): string {
   if (custom?.trim()) return custom.trim();
   const txt = `${niche ?? ""} ${name ?? ""}`;

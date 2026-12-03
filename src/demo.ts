@@ -45,23 +45,70 @@ export async function readWebsite(url: string | null): Promise<string | null> {
   }
 }
 
-export async function createDemo(env: Env, leadId: string, opts: { services?: string; hours?: string } = {}): Promise<Demo> {
-  const base = env.PUBLIC_URL ?? "";
+export function demoPublicUrl(env: Env, slug: string): string {
+  const ext = env.DEMO_PUBLIC_URL?.trim().replace(/\/+$/, "");
+  if (ext) return `${ext}/${slug}`;
+  return `${(env.PUBLIC_URL ?? "").replace(/\/+$/, "")}/demo/${slug}`;
+}
+
+async function publishExternalDemo(env: Env, d: Demo, lead: any): Promise<string | null> {
+  const ext = env.DEMO_PUBLIC_URL?.trim().replace(/\/+$/, "");
+  if (!ext) return null;
+  try {
+    const res = await fetch(`${ext}/api/create-demo`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(6000),
+      body: JSON.stringify({
+        slug: d.slug,
+        business_name: d.business,
+        niche: d.category || lead.niche || "Servicios",
+        city: d.city || "",
+        profile: {
+          category: d.category,
+          services: d.services,
+          hours: d.hours,
+          rating: d.rating,
+          phone: lead.phone,
+        },
+        system_prompt: compileDemoPrompt(d, TONE),
+        welcome_message: `¡Hola! 👋 Gracias por escribir a ${d.business}. ¿En qué te puedo ayudar hoy?`,
+      }),
+    });
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => null) as any;
+    const rawUrl = typeof body?.demo_url === "string" && body.demo_url.trim() ? body.demo_url.trim() : null;
+    return rawUrl || `${ext}/${d.slug}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function createDemo(env: Env, leadId: string, opts: { services?: string; hours?: string } = {}): Promise<Demo & { url: string }> {
+  const base = (env.PUBLIC_URL ?? "").replace(/\/+$/, "");
   const lead = await env.DB.prepare("SELECT * FROM leads WHERE phone = ?").bind(leadId).first<any>();
   if (!lead) throw new Error("No existe el prospecto");
   const existing = await env.DB.prepare("SELECT * FROM demos WHERE lead = ?").bind(leadId).first<Demo>();
   const knowledge = existing?.knowledge ?? (await readWebsite(lead.web));
+  let demo: Demo;
+  const isNew = !existing;
   if (existing) {
     await env.DB.prepare("UPDATE demos SET services = COALESCE(?, services), hours = COALESCE(?, hours), knowledge = ? WHERE slug = ?")
       .bind(opts.services ?? null, opts.hours ?? null, knowledge, existing.slug).run();
-    return (await env.DB.prepare("SELECT * FROM demos WHERE slug = ?").bind(existing.slug).first<Demo>())!;
+    demo = (await env.DB.prepare("SELECT * FROM demos WHERE slug = ?").bind(existing.slug).first<Demo>())!;
+  } else {
+    const slug = slugify(shortName(lead.name));
+    await env.DB.prepare(
+      `INSERT INTO demos (slug, lead, business, city, category, knowledge, services, hours, rating, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(slug, leadId, shortName(lead.name), lead.city, lead.category ?? lead.niche ?? null, knowledge, opts.services ?? null, opts.hours ?? null, lead.rating ?? null, now()).run();
+    demo = (await env.DB.prepare("SELECT * FROM demos WHERE slug = ?").bind(slug).first<Demo>())!;
   }
-  const slug = slugify(shortName(lead.name));
-  await env.DB.prepare(
-    `INSERT INTO demos (slug, lead, business, city, category, knowledge, services, hours, rating, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(slug, leadId, shortName(lead.name), lead.city, lead.category ?? lead.niche ?? null, knowledge, opts.services ?? null, opts.hours ?? null, lead.rating ?? null, now()).run();
-  await addNote(env, leadId, `🔗 Demo creada${knowledge ? " (leyó su web)" : ""}: ${base}/demo/${slug}`);
-  return (await env.DB.prepare("SELECT * FROM demos WHERE slug = ?").bind(slug).first<Demo>())!;
+  const externalUrl = await publishExternalDemo(env, demo, lead);
+  const url = externalUrl || `${base}/demo/${demo.slug}`;
+  if (isNew) {
+    await addNote(env, leadId, `🔗 Demo creada${knowledge ? " (leyó su web)" : ""}: ${url}`);
+  }
+  return { ...demo, url };
 }
 
 export async function getDemo(env: Env, slug: string): Promise<Demo | null> {

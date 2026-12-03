@@ -5,7 +5,7 @@ import { colorFor, prospectingStart, responseMinutes } from "./timer.ts";
 import APP from "./app.html";
 import { api } from "./api.ts";
 import { dailyPulse, notify } from "./alerts.ts";
-import { lineLabel, triggerLineShield } from "./lines.ts";
+import { isPhoneLine, lineLabel, triggerLineShield } from "./lines.ts";
 import { accessCheck } from "./access.ts";
 import { sendTest, verifySent } from "./auto.ts";
 import { watchLines } from "./linewatch.ts";
@@ -18,7 +18,7 @@ import { autoHunt, PAISES, runHunt } from "./hunt.ts";
 import { generateOne, runOrder, panelRoute as websPanel, publicRoute as webPublic } from "./webdemos.ts";
 import { auditDeliveries, sendErrorText, sendFirst, sendReady, setSetting, setting, tick } from "./auto.ts";
 import type { Msg } from "./timer.ts";
-import { agentCases, agentCron, agentMode, agentTurn, callMinutes, decide, openRouter, sendDraft, callSlots, type AgentStage } from "./agent.ts";
+import { agentCases, agentCron, agentMode, agentTurn, callMinutes, decide, handleAiAgentReply, openRouter, sendDraft, callSlots, type AgentStage } from "./agent.ts";
 import { humanDuration } from "./timer.ts";
 import { complete } from "./llm.ts";
 import { addDncBoth, enqueueWebhookDebounce, inspectInboundMedia, isBlockedDnc, processPendingWebhooks, retryWebhookFailures } from "./webhook.ts";
@@ -138,7 +138,7 @@ async function reanalyze(env: Env): Promise<void> {
   await setSetting(env, "reanalyze_result", `${new Date().toISOString()} ${conv}`);
 }
 
-async function handleReply(env: Env, data: any): Promise<void> {
+export async function handleReply(env: Env, data: any): Promise<void> {
   const conversationId: string = data.conversation_id;
   if (await isBlockedDnc(env, [data.contact_id, conversationId])) return;
 
@@ -225,9 +225,10 @@ async function handleReply(env: Env, data: any): Promise<void> {
 
   // CRM: la respuesta queda en la ficha del prospecto.
   const lead = lead0;
-  if (data.number) {
-    const label = await lineLabel(env, String(data.number));
-    const num = String(data.number).replace(/\D/g, "");
+  const rawLine = data.channel_phone ?? data.line_number ?? data.number;
+  if (rawLine && isPhoneLine(rawLine)) {
+    const label = await lineLabel(env, String(rawLine));
+    const num = String(rawLine).replace(/\D/g, "");
     const had = await env.DB.prepare("SELECT line FROM leads WHERE phone = ?").bind(lead).first<{ line: string | null }>();
     if (!had?.line) {
       await env.DB.prepare("UPDATE leads SET line = ? WHERE phone = ?").bind(num, lead).run();
@@ -277,6 +278,11 @@ async function handleReply(env: Env, data: any): Promise<void> {
        ON CONFLICT(conversation_id) DO UPDATE SET stage = 'traspaso', handoff_reason = 'derivó a otro contacto', updated_at = ?3`,
     ).bind(conversationId, lead, now()).run().catch(() => {});
     await notify(env, lead, "traspaso", `📇 Derivó a otro contacto: “${content.slice(0, 120)}”`);
+    return;
+  }
+
+  if (intent === "agente_ia") {
+    await handleAiAgentReply(env, { conversationId, lead, content });
     return;
   }
 

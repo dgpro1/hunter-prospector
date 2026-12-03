@@ -7,7 +7,7 @@ import { addNote, setStage, STAGES, STAGE_LABEL, type Stage } from "./store.ts";
 import { PAISES } from "./hunt.ts";
 import { buildOpener, listOffers, saveOffer, suggestOffer } from "./offers.ts";
 import { rewriteOpeners } from "./leads.ts";
-import { createDemo } from "./demo.ts";
+import { createDemo, demoPublicUrl } from "./demo.ts";
 import { listLines, renameLine } from "./lines.ts";
 import { linkTelegram, listAlerts, markSeen } from "./alerts.ts";
 import { pushAll, saveSubscription, vapidPublic } from "./push.ts";
@@ -85,7 +85,7 @@ export async function api(req: Request, url: URL, env: Env): Promise<Response> {
     const b: any = await req.json().catch(() => ({}));
     try {
       const d = await createDemo(env, dm[1], { services: b.services || undefined, hours: b.hours || undefined });
-      return json({ demo: d, url: `${url.origin}/demo/${d.slug}`, ...(await leadDetail(env, dm[1])) });
+      return json({ demo: d, url: d.url ?? demoPublicUrl(env, d.slug), ...(await leadDetail(env, dm[1])) });
     } catch (e) { return json({ error: String(e) }, 400); }
   }
   const ar = path.match(/^\/lead\/([\w-]+)\/agent-resume$/);

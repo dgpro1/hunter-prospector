@@ -10,6 +10,11 @@ export type LineWarmup = {
   shield_until?: string | null;
 };
 
+/** Solo son líneas WhatsApp reales las que tienen al menos 10 dígitos (evita guardar números de conversación). */
+export function isPhoneLine(n: unknown): boolean {
+  return String(n ?? "").replace(/\D/g, "").length >= 10;
+}
+
 /** Cupo diario real de una línea según días de warm-up (8 → 15 → 20) y Auto-Escudo temporal. */
 export function lineDailyCap(line: LineWarmup, now = new Date()): number {
   const since = Date.parse(line.warmup_started_at || line.created_at || "");
@@ -34,8 +39,27 @@ export async function effectiveDailyQuota(env: Env, now = new Date()): Promise<n
     const r = await env.DB.prepare("SELECT number, created_at FROM lines").all<LineWarmup>().catch(() => ({ results: [] }));
     rows = r.results ?? [];
   }
-  if (rows.length > 0) {
-    const sum = rows.reduce((acc, l) => acc + lineDailyCap(l, now), 0);
+  const realRows = rows.filter((l) => isPhoneLine(l.number));
+  const byNumber = new Map(realRows.map((l) => [String(l.number).replace(/\D/g, ""), l]));
+  let activeRows: LineWarmup[] = realRows;
+  const stateRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'lines_state'").first<{ value: string }>().catch(() => null);
+  if (stateRow?.value) {
+    try {
+      const parsed = JSON.parse(stateRow.value);
+      if (parsed && typeof parsed === "object") {
+        const connectedNums = [...new Set(
+          Object.values(parsed)
+            .filter((v: any) => v && v.connected === true && isPhoneLine(v.number))
+            .map((v: any) => String(v.number).replace(/\D/g, "")),
+        )];
+        if (connectedNums.length > 0) {
+          activeRows = connectedNums.map((num) => byNumber.get(num) ?? { number: num, created_at: now.toISOString() });
+        }
+      }
+    } catch {}
+  }
+  if (activeRows.length > 0) {
+    const sum = activeRows.reduce((acc, l) => acc + lineDailyCap(l, now), 0);
     return Math.max(1, Math.min(200, sum));
   }
   const qRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'daily_quota'").first<{ value: string }>().catch(() => null);
@@ -63,6 +87,7 @@ export async function triggerLineShield(
 }
 
 export async function lineLabel(env: Env, number: string): Promise<string> {
+  if (!isPhoneLine(number)) return "Línea";
   const n = number.replace(/\D/g, "");
   const row = await env.DB.prepare("SELECT label FROM lines WHERE number = ?").bind(n).first<{ label: string }>();
   if (row) return row.label;

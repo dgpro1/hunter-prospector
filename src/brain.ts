@@ -19,7 +19,7 @@ export function toneFor(phone?: string | null): string {
 }
 
 export type Who = "equipo" | "dueno" | "desconocido";
-export type Intent = "interesado" | "pregunta" | "derivacion" | "no_interesa" | "hostil_spam" | "otro";
+export type Intent = "interesado" | "pregunta" | "derivacion" | "no_interesa" | "hostil_spam" | "agente_ia" | "otro";
 export type AutoType = "ausencia" | "bienvenida" | "menu_bot" | null;
 export type Branch = "tarde" | "rapido" | "equipo" | "dueno" | "seguimiento" | "cierre" | "automatico";
 
@@ -62,6 +62,12 @@ const AWAY_PATTERNS = [
 
 export const HOSTILE_RE = /\b(spam|estafa|fraude|bloquear|reportar|denunciar|no me vuelvas a escribir|deja de molestar|stop messaging|scam|harass|unsubscribe|remove my number)\b/i;
 export const DERIVACION_RE = /\b(te paso el n[uú]mero|escr[ií]b(?:ele|e) (?:a|al)|comun[ií]cate al|encargad[oa] de|con (?:el |la )?gerente|con administraci[oó]n|departamento de marketing|al correo)\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}/i;
+export const AI_AGENT_RE = /(?:soy (?:el |la |un |una )?(?:asistente virtual|agente (?:virtual|de ia|inteligente)|bot|ia de)|asistente virtual de|me encargo de ayudar a los (?:pacientes|clientes) con sus citas|por este canal solo puedo recibir solicitudes|estoy tomando nota.*para que un colega|no tengo (?:acceso|los detalles) sobre c[oó]mo recibir propuestas externas|\b(?:virtual|ai) assistant\b)/i;
+const EXPLICIT_AI_SELF_RE = /(?:asistente virtual|agente (?:virtual|de ia|inteligente)|me encargo de ayudar a los (?:pacientes|clientes))/i;
+
+export function canAgentRelay(text: string): boolean {
+  return /(?:puedo pasar|tomando nota|dejar(?:le|nos)? (?:tu |el |un )?(?:mensaje|recado|contacto|datos)|para que un (?:colega|asesor|compa[ñn]ero) te responda|¿?con qui[eé]n tengo el gusto|comp[aá]rteme tu nombre|le har[eé] llegar)/i.test(text);
+}
 
 export const autoShaped = (text: string) =>
   MENU_BOT_PATTERNS.some((r) => r.test(text))
@@ -109,13 +115,14 @@ export async function analyze(env: Env, history: Msg[], latest: string, secondsA
   const prompt =
     "Analizas una conversación de WhatsApp en la que Daniel (Hunter AI) le escribió primero a un negocio para ofrecerle un asistente de IA. " +
     "Mira el ÚLTIMO mensaje del NEGOCIO dentro del contexto completo. Responde SOLO JSON: " +
-    '{"auto":true|false,"who":"equipo|dueno|desconocido","intent":"interesado|pregunta|derivacion|no_interesa|hostil_spam|otro","summary":"una frase"}. ' +
+    '{"auto":true|false,"who":"equipo|dueno|desconocido","intent":"interesado|pregunta|derivacion|no_interesa|hostil_spam|agente_ia|otro","summary":"una frase"}. ' +
     "auto=true si es un mensaje automático de WhatsApp Business (bienvenida, ausencia, menú 1/2/3, fuera de horario). " +
-    "auto=false si una persona responde de verdad. " +
+    "auto=false si una persona o un asistente virtual conversacional responde de verdad. " +
     "who=dueno si dice ser el dueño, doctor, director o fundador; equipo si es recepción, asistente o secretaria. " +
-    "intent=hostil_spam si acusa spam/estafa o amenaza con bloquear/reportar; no_interesa si rechaza amablemente; derivacion si remite a otro número, correo o área; interesado si quiere ver la demo o saber más; pregunta si pregunta algo concreto. " +
+    "intent=hostil_spam si acusa spam/estafa o amenaza con bloquear/reportar; no_interesa si rechaza amablemente; agente_ia si quien responde es otro asistente virtual/agente IA del negocio que atiende pacientes o toma recados; derivacion si remite a otro número, correo o área; interesado si quiere ver la demo o saber más; pregunta si pregunta algo concreto. " +
     "summary: qué dijo el negocio, en español, en una frase." +
     (hinted ? ` Pista: detectado patrón automático (${hintedType}).` : "");
+  const isAiAgent = AI_AGENT_RE.test(latest) && (secondsAfterOurs === null || secondsAfterOurs >= 8 || EXPLICIT_AI_SELF_RE.test(latest));
   try {
     const out: any = await env.AI.run(env.CLASSIFY_MODEL as any, {
       messages: [{ role: "system", content: prompt }, { role: "user", content: `${convo}\n\nÚLTIMO MENSAJE DEL NEGOCIO: ${latest.slice(0, 1500)}` }],
@@ -124,16 +131,22 @@ export async function analyze(env: Env, history: Msg[], latest: string, secondsA
     const raw = typeof out?.response === "string" ? out.response : JSON.stringify(out?.response ?? "");
     const json = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
     const who: Who = ["equipo", "dueno"].includes(json.who) ? json.who : "desconocido";
-    let intent: Intent = ["interesado", "pregunta", "derivacion", "no_interesa", "hostil_spam"].includes(json.intent) ? json.intent : "otro";
+    let intent: Intent = ["interesado", "pregunta", "derivacion", "no_interesa", "hostil_spam", "agente_ia"].includes(json.intent) ? json.intent : "otro";
     const isHostile = intent === "hostil_spam" || (HOSTILE_RE.test(latest) && !autoShaped(latest));
     if (isHostile) intent = "hostil_spam";
     const isRefusal = intent === "no_interesa" || intent === "hostil_spam";
+    if (!isHostile && isAiAgent) {
+      return { auto: false, autoType: null, who: "desconocido", intent: "agente_ia", summary: String(json.summary ?? "Respondió un asistente virtual del negocio").slice(0, 200) };
+    }
     const fastBot = secondsAfterOurs !== null && secondsAfterOurs < 8;
     const auto = isRefusal && !autoShaped(latest) ? false : fastBot || Boolean(json.auto) || hinted;
     if (!auto && intent === "otro" && DERIVACION_RE.test(latest)) intent = "derivacion";
     const autoType: AutoType = auto ? (hintedType ?? "bienvenida") : null;
     return { auto, autoType, who: auto ? "desconocido" : who, intent: auto ? "otro" : intent, summary: String(json.summary ?? "").slice(0, 200) };
   } catch {
+    if (!HOSTILE_RE.test(latest) && isAiAgent) {
+      return { auto: false, autoType: null, who: "desconocido", intent: "agente_ia", summary: "Respondió un asistente virtual del negocio" };
+    }
     const fallbackIntent: Intent = !hinted && DERIVACION_RE.test(latest) ? "derivacion" : "otro";
     return { auto: hinted, autoType: hintedType, who: "desconocido", intent: hinted ? "otro" : fallbackIntent, summary: "" };
   }

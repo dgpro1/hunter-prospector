@@ -4,7 +4,7 @@ import { CrmError, crmLines, messages, reply, startChat, type Env, type Line } f
 import { lineDailyCap, lineLabel, shortNumber, triggerLineShield } from "./lines.ts";
 import { notifySystem } from "./alerts.ts";
 import { addNote } from "./store.ts";
-import { OPENER_V } from "./offers.ts";
+import { OPENER_V, refreshOpenerGreeting } from "./offers.ts";
 import { fillToday, markLead, markRescueSent, pickRescueLead, rewriteOpeners, today, topUpToday } from "./leads.ts";
 
 const US_PACIFIC_AREAS = new Set([
@@ -350,7 +350,11 @@ export async function tick(env: Env, date = new Date(), opts: { rng?: () => numb
     if (!lock.meta.changes) continue;
 
     try {
-      const usedNum = await sendFirst(env, lead.phone, lead.opener, line);
+      const openerText = refreshOpenerGreeting(lead.opener, lead.phone, date);
+      if (openerText !== lead.opener) {
+        await env.DB.prepare("UPDATE leads SET opener = ? WHERE phone = ?").bind(openerText, lead.phone).run().catch(() => {});
+      }
+      const usedNum = await sendFirst(env, lead.phone, openerText, line);
       await markLead(env, lead.phone, "enviado");
       await env.DB.prepare("UPDATE leads SET locked_at = NULL WHERE phone = ?").bind(lead.phone).run().catch(() => {});
       await setSetting(env, "send_5xx_streak", "0");

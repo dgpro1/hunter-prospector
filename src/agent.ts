@@ -3,16 +3,16 @@
 import type { Env, Line } from "./crm.ts";
 import { bookCall, CrmError, crmLines, freeTimes, messages, reply, startChat } from "./crm.ts";
 import type { Msg } from "./timer.ts";
-import { toneFor } from "./brain.ts";
+import { canAgentRelay, toneFor } from "./brain.ts";
 import { cleanHours, inWindow, setting, zoneFor, type Hours } from "./auto.ts";
 import { addNote, setStage } from "./store.ts";
 import { notify } from "./alerts.ts";
-import { createDemo } from "./demo.ts";
+import { createDemo, demoPublicUrl } from "./demo.ts";
 import { cleanThink, complete } from "./llm.ts";
 import { today } from "./leads.ts";
 
 export type Mode = "apagado" | "sombra" | "auto";
-export type AgentStage = "conversando" | "demo_enviada" | "llamada_propuesta" | "agendada" | "traspaso" | "dormido" | "cerrado";
+export type AgentStage = "conversando" | "demo_enviada" | "llamada_propuesta" | "agendada" | "traspaso" | "agente_ia" | "dormido" | "cerrado";
 export type Action = "responder" | "enviar_demo" | "proponer_llamada" | "agendar" | "traspaso";
 export type Decision = { action: Action; message: string; slot: number | null; price: boolean; reason: string };
 export type State = {
@@ -249,6 +249,14 @@ export type Llm = (system: string, convo: { role: string; content: string }[]) =
 
 export const openRouter = (env: Env): Llm => (system, convo) => complete(env, [{ role: "system", content: system }, ...convo], 500);
 
+const workersAiLlm = (env: Env): Llm => async (system, convo) => {
+  const out: any = await env.AI.run((env.DEMO_FALLBACK_MODEL || env.CLASSIFY_MODEL) as any, {
+    messages: [{ role: "system", content: `${system}\nCRÍTICO: responde ÚNICAMENTE con un objeto JSON válido, sin texto adicional.` }, ...convo],
+    max_tokens: 500,
+  });
+  return cleanThink(typeof out?.response === "string" ? out.response : JSON.stringify(out?.response ?? ""));
+};
+
 export type Context = {
   business: string; phone: string; stage: AgentStage; demoUrl: string | null; demoViewed: boolean;
   slots: string[]; followup: number | null; summary?: string; priceAsks: number; cases?: string; postDemo?: boolean;
@@ -261,6 +269,7 @@ const STAGE_GOAL: Record<AgentStage, string> = {
   llamada_propuesta: "Ya le ofreciste horarios para la llamada. Ayúdalo a elegir uno; si elige, agenda.",
   agendada: "La llamada ya está agendada.",
   traspaso: "Daniel lleva este chat.",
+  agente_ia: "Respondió un asistente virtual del negocio.",
   dormido: "No respondía; volvió a escribir. Retoma con calidez desde donde quedó.",
   cerrado: "Dijo que no le interesa.",
 };
@@ -404,6 +413,53 @@ export async function handoff(env: Env, conversationId: string, lead: string, re
   await notify(env, lead, "traspaso", `el agente te pasó el chat (${reason})${suggestion ? `. Sugiere: “${suggestion.slice(0, 160)}”` : ""}`);
 }
 
+/** Maneja una respuesta de un agente IA del negocio: deja máximo 1 recado si lo admite y bloquea bucles futuros. */
+export async function handleAiAgentReply(
+  env: Env,
+  opts: { conversationId: string; lead: string; content: string; at?: Date },
+): Promise<"skipped" | "relayed" | "drafted" | "muted"> {
+  const stamp = now(opts.at);
+  const existingState = await env.DB.prepare("SELECT stage FROM agent_state WHERE conversation_id = ?")
+    .bind(opts.conversationId).first<{ stage: string }>();
+  if (existingState?.stage === "agente_ia") return "skipped";
+
+  await env.DB.prepare(
+    `INSERT INTO agent_state (conversation_id, lead, stage, handoff_reason, last_in_at, created_at, updated_at)
+     VALUES (?1, ?2, 'agente_ia', 'respondió agente IA del negocio', ?3, ?3, ?3)
+     ON CONFLICT(conversation_id) DO UPDATE SET stage = 'agente_ia', handoff_reason = 'respondió agente IA del negocio', last_in_at = ?3, updated_at = ?3`,
+  ).bind(opts.conversationId, opts.lead, stamp).run().catch(() => {});
+
+  if (!canAgentRelay(opts.content)) {
+    await addNote(env, opts.lead, "🤖 Respondió un agente IA del negocio (no admite recados comerciales; sin respuesta automática)");
+    await notify(env, opts.lead, "traspaso", `🤖 Agente IA detectado (sin recado): “${opts.content.slice(0, 120)}”`);
+    return "muted";
+  }
+
+  const mode = await agentMode(env);
+  const demo = await createDemo(env, opts.lead).catch(() => null);
+  const demoUrl = demo?.url ?? "";
+  const danielWa = (await setting(env, "daniel_wa"))?.replace(/\D/g, "") || "";
+  const relayText =
+    `Hola, soy Daniel García de Hunter AI. Te dejo el recado para dirección/gerencia: les preparé una demo personalizada de cómo optimizar su atención y agendamiento por WhatsApp` +
+    `${demoUrl ? ` aquí: ${demoUrl}` : ""}${danielWa ? ` — si desean verlo en 15 min, me escriben directo al wa.me/${danielWa}` : ""}. ¡Gracias!`;
+
+  if (mode === "auto") {
+    await reply(env, opts.conversationId, relayText, `agente-ia-${opts.conversationId}`);
+    await env.DB.prepare("INSERT INTO agent_sent (conversation_id, content, created_at) VALUES (?, ?, ?)").bind(opts.conversationId, relayText, stamp).run();
+    await env.DB.prepare("UPDATE agent_state SET last_out_at = ?, updated_at = ? WHERE conversation_id = ?").bind(stamp, stamp, opts.conversationId).run().catch(() => {});
+    await addNote(env, opts.lead, "🤖 Respondió un agente IA del negocio — se dejó 1 recado para dirección (sin bucle)");
+    await notify(env, opts.lead, "traspaso", `🤖 Agente IA detectado (recado enviado): “${opts.content.slice(0, 120)}”`);
+    return "relayed";
+  }
+
+  await env.DB.prepare("UPDATE drafts SET status = 'descartado' WHERE conversation_id = ? AND status IN ('pendiente', 'programado')").bind(opts.conversationId).run();
+  await env.DB.prepare("INSERT INTO drafts (id, conversation_id, branch, text, status, created_at) VALUES (?, ?, 'agente:responder', ?, 'pendiente', ?)")
+    .bind(crypto.randomUUID(), opts.conversationId, relayText, stamp).run();
+  await addNote(env, opts.lead, "🤖 Respondió un agente IA del negocio — recado listo en panel para aprobar");
+  await notify(env, opts.lead, "agente", `🤖 Agente IA detectado. Borrador de recado: “${relayText.slice(0, 160)}”`);
+  return "drafted";
+}
+
 /** Devuelve un chat de traspaso al Agente Cerrador y fija `resumed_at` para no re-disparar por mensajes viejos de Daniel. */
 export async function returnToAgent(env: Env, leadOrConvId: string, at = new Date()): Promise<State | null> {
   let st = await env.DB.prepare("SELECT * FROM agent_state WHERE conversation_id = ? OR lead = ? LIMIT 1").bind(leadOrConvId, leadOrConvId).first<State>();
@@ -428,7 +484,7 @@ export type Turn = {
 async function leadInfo(env: Env, lead: string) {
   const l = await env.DB.prepare("SELECT name, phone FROM leads WHERE phone = ?").bind(lead).first<{ name: string; phone: string }>();
   const d = await env.DB.prepare("SELECT slug, views FROM demos WHERE lead = ?").bind(lead).first<{ slug: string; views: number }>();
-  return { business: l?.name ?? "el negocio", demoUrl: d ? `${env.PUBLIC_URL}/demo/${d.slug}` : null, demoViewed: Boolean(d?.views) };
+  return { business: l?.name ?? "el negocio", demoUrl: d ? demoPublicUrl(env, d.slug) : null, demoViewed: Boolean(d?.views) };
 }
 
 /**
@@ -438,7 +494,7 @@ async function leadInfo(env: Env, lead: string) {
 export async function agentTurn(env: Env, t: Turn): Promise<Decision | null> {
   const at = t.at ?? new Date();
   const state = await ensureState(env, t.conversationId, t.lead, at);
-  if (state.stage === "traspaso" || state.stage === "cerrado") return null;
+  if (state.stage === "traspaso" || state.stage === "cerrado" || state.stage === "agente_ia") return null;
   const isFollowup = t.followup !== undefined && t.followup !== null;
   if (!isFollowup && !t.postDemo) {
     await patch(env, t.conversationId, { last_in_at: now(at), followups: 0, ...(state.stage === "dormido" ? { stage: "conversando" as AgentStage, slots: null } : {}) }, at);
@@ -466,7 +522,10 @@ export async function agentTurn(env: Env, t: Turn): Promise<Decision | null> {
     demoViewed: info.demoViewed, slots, followup: isFollowup ? t.followup! : null, summary: t.summary, priceAsks: state.price_asks, cases,
     postDemo: t.postDemo, callMinutes: mins,
   };
-  const d = await decide(t.llm ?? openRouter(env), ctx, t.history, t.autoTimes);
+  let d = await decide(t.llm ?? openRouter(env), ctx, t.history, t.autoTimes);
+  if (!t.llm && d.action === "traspaso" && d.reason === "la IA respondió algo ilegible") {
+    d = await decide(workersAiLlm(env), ctx, t.history, t.autoTimes).catch(() => d);
+  }
   if (d.price) await patch(env, t.conversationId, { price_asks: state.price_asks + 1 }, at);
   if (cal.source !== "crm" && (d.action === "proponer_llamada" || d.action === "agendar" || d.action === "traspaso")) {
     const detail = cal.error ? cal.error.slice(0, 120) : "sin horarios disponibles en el calendario";
@@ -481,7 +540,7 @@ export async function agentTurn(env: Env, t: Turn): Promise<Decision | null> {
   const payload: Record<string, unknown> = { reason: d.reason };
   if (d.action === "enviar_demo") {
     const demo = await createDemo(env, t.lead);
-    text = withDemo(text, `${env.PUBLIC_URL}/demo/${demo.slug}`);
+    text = withDemo(text, demo.url);
   }
   if (d.action === "proponer_llamada") payload.slots = slots;
   if (d.action === "agendar") {
@@ -664,7 +723,8 @@ export async function sendDraft(env: Env, row: any, text: string, at = new Date(
        ON CONFLICT(key) DO UPDATE SET value = CAST((CAST(COALESCE(NULLIF(value, ''), '0') AS INTEGER) + 1) AS TEXT)`,
     ).run();
   }
-  await addNote(env, lead, `🧠 El agente respondió: “${finalText.slice(0, 140)}”`);
+  const noteText = finalText.includes("http") ? finalText.slice(0, 280) : finalText.slice(0, 140);
+  await addNote(env, lead, `🧠 El agente respondió: “${noteText}”`);
   return true;
 }
 

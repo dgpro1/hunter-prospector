@@ -16,6 +16,7 @@ export type Env = {
   TELEGRAM_BOT_TOKEN?: string;
   VAPID_JWK?: string;
   PUBLIC_URL: string;
+  DEMO_PUBLIC_URL?: string;
   SITE_MODEL?: string;            // modelo de OpenRouter para escribir las webs demo (si no, OPENROUTER_MODEL)
   LLM_MODELS?: string;           // modelos de OpenRouter en orden, separados por comas, para todo el texto (si no, OPENROUTER_MODEL)
   DEMO_MODEL?: string;           // modelos de OpenRouter para la demo, separados por comas (si no, OPENROUTER_MODEL)
