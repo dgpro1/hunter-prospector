@@ -162,7 +162,7 @@ export async function freeTimes(env: Env, dateFrom: string, dateTo: string, minu
  */
 export async function bookCall(
   env: Env, opts: { title: string; start: string; minutes: number; conversationId: string; notes: string },
-): Promise<{ id: string }> {
+): Promise<{ id: string; meetUrl: string | null }> {
   const r = await call(env, "/appointments", {
     method: "POST",
     headers: { "Idempotency-Key": `llamada-${opts.conversationId}-${opts.start}` },
@@ -171,5 +171,10 @@ export async function bookCall(
       conversation_id: opts.conversationId, notes: opts.notes.slice(0, 2000), created_by_role: "ai",
     }),
   });
-  return { id: String(r.id) };
+  const src = r?.appointment ?? r?.data ?? r;
+  const rawUrl =
+    src?.meet_url ?? src?.meet_link ?? src?.hangout_link ?? src?.hangoutLink ??
+    src?.meeting_url ?? src?.google_meet_url ?? src?.video_url ?? src?.join_url ?? null;
+  const meetUrl = typeof rawUrl === "string" && rawUrl.trim() ? rawUrl.trim() : null;
+  return { id: String(r?.id ?? src?.id ?? crypto.randomUUID()), meetUrl };
 }

@@ -19,31 +19,66 @@ export function toneFor(phone?: string | null): string {
 }
 
 export type Who = "equipo" | "dueno" | "desconocido";
-export type Intent = "interesado" | "pregunta" | "no_interesa" | "otro";
+export type Intent = "interesado" | "pregunta" | "derivacion" | "no_interesa" | "hostil_spam" | "otro";
+export type AutoType = "ausencia" | "bienvenida" | "menu_bot" | null;
 export type Branch = "tarde" | "rapido" | "equipo" | "dueno" | "seguimiento" | "cierre" | "automatico";
 
-/** ¿Es un mensaje automático (bienvenida, ausencia o respuesta rápida de WhatsApp Business)? Señales sin IA. */
-// Bienvenidas: solo cuentan si llegan poco después de nuestro mensaje (una persona también puede saludar así).
+const MENU_BOT_PATTERNS = [
+  /\bopci[oó]n\s*[123]\b/i,
+  /\bmarca\s*[123]\b/i,
+  /\bdigita\s*(un\s*n[uú]mero|\d)\b/i,
+  /\bresponde\s*(?:con\s*)?(?:el\s*)?(?:n[uú]mero\s*)?[123]\b/i,
+  /\bpress\s*[123]\b/i,
+  /\breply\s*(?:with\s*)?[123]\b/i,
+  /\b(?:main menu|men[uú] principal)\b/i,
+  /(?:^|\n)\s*1[.)\-]\s+\S+[\s\S]{1,140}(?:\n)\s*2[.)\-]\s+\S+/,
+];
+
 const GREETING_PATTERNS = [
   /gracias por (comunicarte|comunicarse|escribirnos|contactarnos|tu mensaje|su mensaje)/i,
   /bienvenid[oa] a /i,
   /¿?en qu[eé] (te|le) podemos ayudar\??/i,
   /¿?c[oó]mo (te|le) podemos ayudar\??/i,
+  /\bthanks? for (?:reaching out|contacting|messaging)/i,
+  /\bthank you for your message\b/i,
+  /\bwelcome to /i,
+  /\bhow can (?:we|i) help\b/i,
 ];
-// Ausencias y avisos: son automáticos a cualquier hora.
+
 const AWAY_PATTERNS = [
   /mensaje autom[aá]tico/i,
   /no (podemos|puedo) (responder|contestar|atender)/i,
   /(en breve|a la brevedad|lo antes posible)/i,
   /(fuera del?|nuestro) horario/i,
   /en este momento no (estamos|podemos)/i,
+  /\bout of office\b/i,
+  /\baway right now\b/i,
+  /\bcurrently unavailable\b/i,
+  /\bwe(?:'re| are) closed\b/i,
+  /\boutside (?:our )?(?:business|office) hours\b/i,
+  /\bautomated (?:message|response|reply)\b/i,
+  /\bget back to you (?:shortly|as soon as possible)\b/i,
 ];
-export const autoShaped = (text: string) => AWAY_PATTERNS.some((r) => r.test(text)) || GREETING_PATTERNS.some((r) => r.test(text));
+
+export const HOSTILE_RE = /\b(spam|estafa|fraude|bloquear|reportar|denunciar|no me vuelvas a escribir|deja de molestar|stop messaging|scam|harass|unsubscribe|remove my number)\b/i;
+export const DERIVACION_RE = /\b(te paso el n[uú]mero|escr[ií]b(?:ele|e) (?:a|al)|comun[ií]cate al|encargad[oa] de|con (?:el |la )?gerente|con administraci[oó]n|departamento de marketing|al correo)\b|[\w.+-]+@[\w.-]+\.[a-z]{2,}/i;
+
+export const autoShaped = (text: string) =>
+  MENU_BOT_PATTERNS.some((r) => r.test(text))
+  || AWAY_PATTERNS.some((r) => r.test(text))
+  || GREETING_PATTERNS.some((r) => r.test(text));
+
+/** Clasifica tipo de mensaje automático ES/EN sin gastar LLM; <8 s se considera bot (evita falsos en recepcionistas 8–10 s). */
+export function detectAutoType(text: string, secondsAfterOurs: number | null): AutoType {
+  if (MENU_BOT_PATTERNS.some((r) => r.test(text))) return "menu_bot";
+  if (AWAY_PATTERNS.some((r) => r.test(text))) return "ausencia";
+  if (GREETING_PATTERNS.some((r) => r.test(text)) && (secondsAfterOurs === null || secondsAfterOurs < 180)) return "bienvenida";
+  if (secondsAfterOurs !== null && secondsAfterOurs < 8) return "bienvenida";
+  return null;
+}
+
 export function looksAutomatic(text: string, secondsAfterOurs: number | null): boolean {
-  // Una respuesta a los pocos segundos de nuestro mensaje casi nunca la escribe una persona.
-  if (secondsAfterOurs !== null && secondsAfterOurs < 10) return true;
-  if (AWAY_PATTERNS.some((r) => r.test(text))) return true;
-  return GREETING_PATTERNS.some((r) => r.test(text)) && (secondsAfterOurs === null || secondsAfterOurs < 180);
+  return detectAutoType(text, secondsAfterOurs) !== null;
 }
 
 /** Compatibilidad: solo quién y qué (para el simulador). */
@@ -52,14 +87,20 @@ export async function classify(env: Env, text: string): Promise<{ who: Who; inte
   return { who: a.who, intent: a.intent };
 }
 
-export type Analysis = { auto: boolean; who: Who; intent: Intent; summary: string };
+export type Analysis = { auto: boolean; autoType: AutoType; who: Who; intent: Intent; summary: string };
 
 /**
- * Lee la conversación completa (Workers AI) y dice si el último mensaje del negocio es automático
- * o de una persona, quién contestó y qué quiere. Las señales sin IA mandan cuando son claras.
+ * Lee la conversación completa (Workers AI) y dice si el último mensaje del negocio es automático,
+ * su auto_type, quién contestó y su intención fina (5 salidas). Las señales sin IA mandan cuando son claras.
  */
 export async function analyze(env: Env, history: Msg[], latest: string, secondsAfterOurs: number | null): Promise<Analysis> {
-  const hinted = looksAutomatic(latest, secondsAfterOurs);
+  const hintedType = detectAutoType(latest, secondsAfterOurs);
+  const hinted = hintedType !== null;
+
+  if (HOSTILE_RE.test(latest) && !autoShaped(latest)) {
+    return { auto: false, autoType: null, who: "desconocido", intent: "hostil_spam", summary: "Queja/spam del contacto" };
+  }
+
   const convo = history
     .filter((m) => (m.kind ?? "message") === "message")
     .slice(-14)
@@ -68,13 +109,13 @@ export async function analyze(env: Env, history: Msg[], latest: string, secondsA
   const prompt =
     "Analizas una conversación de WhatsApp en la que Daniel (Hunter AI) le escribió primero a un negocio para ofrecerle un asistente de IA. " +
     "Mira el ÚLTIMO mensaje del NEGOCIO dentro del contexto completo. Responde SOLO JSON: " +
-    '{"auto":true|false,"who":"equipo|dueno|desconocido","intent":"interesado|pregunta|no_interesa|otro","summary":"una frase"}. ' +
-    "auto=true si es un mensaje automático de WhatsApp Business (bienvenida, ausencia, fuera de horario, respuesta rápida genérica que no responde a lo que dijo Daniel). " +
-    "auto=false si una persona responde de verdad a lo que se le escribió. " +
+    '{"auto":true|false,"who":"equipo|dueno|desconocido","intent":"interesado|pregunta|derivacion|no_interesa|hostil_spam|otro","summary":"una frase"}. ' +
+    "auto=true si es un mensaje automático de WhatsApp Business (bienvenida, ausencia, menú 1/2/3, fuera de horario). " +
+    "auto=false si una persona responde de verdad. " +
     "who=dueno si dice ser el dueño, doctor, director o fundador; equipo si es recepción, asistente o secretaria. " +
-    "intent=no_interesa si rechaza o pide no ser contactado; interesado si quiere ver la demo o saber más; pregunta si pregunta algo concreto. " +
+    "intent=hostil_spam si acusa spam/estafa o amenaza con bloquear/reportar; no_interesa si rechaza amablemente; derivacion si remite a otro número, correo o área; interesado si quiere ver la demo o saber más; pregunta si pregunta algo concreto. " +
     "summary: qué dijo el negocio, en español, en una frase." +
-    (hinted ? " Pista: llegó a los pocos segundos o tiene forma de mensaje automático." : "");
+    (hinted ? ` Pista: detectado patrón automático (${hintedType}).` : "");
   try {
     const out: any = await env.AI.run(env.CLASSIFY_MODEL as any, {
       messages: [{ role: "system", content: prompt }, { role: "user", content: `${convo}\n\nÚLTIMO MENSAJE DEL NEGOCIO: ${latest.slice(0, 1500)}` }],
@@ -83,19 +124,24 @@ export async function analyze(env: Env, history: Msg[], latest: string, secondsA
     const raw = typeof out?.response === "string" ? out.response : JSON.stringify(out?.response ?? "");
     const json = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
     const who: Who = ["equipo", "dueno"].includes(json.who) ? json.who : "desconocido";
-    const intent: Intent = ["interesado", "pregunta", "no_interesa"].includes(json.intent) ? json.intent : "otro";
-    // Un rechazo explícito pesa más que la forma; la velocidad sobrehumana pesa más que la IA.
-    // Un "no podemos responder ahora" de un automático no es un rechazo.
-    const auto = intent === "no_interesa" && !autoShaped(latest) ? false : (secondsAfterOurs !== null && secondsAfterOurs < 10) || Boolean(json.auto) || hinted;
-    return { auto, who: auto ? "desconocido" : who, intent: auto ? "otro" : intent, summary: String(json.summary ?? "").slice(0, 200) };
+    let intent: Intent = ["interesado", "pregunta", "derivacion", "no_interesa", "hostil_spam"].includes(json.intent) ? json.intent : "otro";
+    const isHostile = intent === "hostil_spam" || (HOSTILE_RE.test(latest) && !autoShaped(latest));
+    if (isHostile) intent = "hostil_spam";
+    const isRefusal = intent === "no_interesa" || intent === "hostil_spam";
+    const fastBot = secondsAfterOurs !== null && secondsAfterOurs < 8;
+    const auto = isRefusal && !autoShaped(latest) ? false : fastBot || Boolean(json.auto) || hinted;
+    if (!auto && intent === "otro" && DERIVACION_RE.test(latest)) intent = "derivacion";
+    const autoType: AutoType = auto ? (hintedType ?? "bienvenida") : null;
+    return { auto, autoType, who: auto ? "desconocido" : who, intent: auto ? "otro" : intent, summary: String(json.summary ?? "").slice(0, 200) };
   } catch {
-    return { auto: hinted, who: "desconocido", intent: "otro", summary: "" };
+    const fallbackIntent: Intent = !hinted && DERIVACION_RE.test(latest) ? "derivacion" : "otro";
+    return { auto: hinted, autoType: hintedType, who: "desconocido", intent: hinted ? "otro" : fallbackIntent, summary: "" };
   }
 }
 
 /** Elige la rama del árbol de respuestas. */
 export function pickBranch(opts: { isFirstReply: boolean; color: Color; who: Who; intent: Intent }): Branch {
-  if (opts.intent === "no_interesa") return "cierre";
+  if (opts.intent === "no_interesa" || opts.intent === "hostil_spam") return "cierre";
   if (!opts.isFirstReply) return "seguimiento";
   if (opts.who === "dueno") return "dueno";
   if (opts.who === "equipo") return "equipo";

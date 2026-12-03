@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS leads (
   variant TEXT,                                 -- A pregunta-espejo | B demo directa
   opener TEXT,
   day TEXT,                                     -- día (YYYY-MM-DD) en que entró al cupo
+  icp_score INTEGER NOT NULL DEFAULT 0,
+  discard_reason TEXT,
+  rescue_sent_at TEXT,
+  locked_at TEXT,
   created_at TEXT NOT NULL,
   sent_at TEXT
 );
@@ -82,6 +86,7 @@ CREATE TABLE IF NOT EXISTS auto_messages (
   conversation_id TEXT NOT NULL,
   created_at TEXT NOT NULL,
   content TEXT,
+  auto_type TEXT,
   PRIMARY KEY (conversation_id, created_at)
 );
 -- Saludo libre por nicho: reemplaza la frase fija de la apertura. Admite {negocio} {nicho} {resultado} {plazo} {dolor}.
@@ -97,6 +102,7 @@ CREATE TABLE IF NOT EXISTS agent_state (
   handoff_reason TEXT,
   last_in_at TEXT,
   last_out_at TEXT,
+  resumed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -107,3 +113,57 @@ CREATE TABLE IF NOT EXISTS agent_sent (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_sent_conv ON agent_sent(conversation_id);
+
+CREATE TABLE IF NOT EXISTS hunt_targets (
+  id TEXT PRIMARY KEY,
+  niche TEXT NOT NULL,
+  keyword TEXT NOT NULL,
+  city TEXT NOT NULL,
+  country TEXT NOT NULL,
+  tier TEXT NOT NULL DEFAULT 'ganador',
+  status TEXT NOT NULL DEFAULT 'pendiente',
+  last_hunted_at TEXT,
+  last_found INTEGER,
+  last_wa INTEGER,
+  wa_rate REAL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hunt_targets_next ON hunt_targets(status, tier, last_hunted_at);
+
+CREATE TABLE IF NOT EXISTS webhook_pending (
+  conversation_id TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  ready_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS webhook_pending_ready ON webhook_pending(ready_at);
+
+CREATE TABLE IF NOT EXISTS webhook_failures (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  next_retry_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS webhook_failures_next ON webhook_failures(next_retry_at);
+
+CREATE TABLE IF NOT EXISTS appointments (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  lead TEXT NOT NULL,
+  start_at TEXT NOT NULL,
+  duration_minutes INTEGER NOT NULL DEFAULT 15,
+  meet_url TEXT,
+  line TEXT,
+  status TEXT NOT NULL DEFAULT 'confirmada',
+  reminder_sent_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS appointments_start ON appointments(status, reminder_sent_at, start_at);
+
+INSERT OR IGNORE INTO settings (key, value) VALUES
+  ('agent_cases', 'Dental Marbella (clínica dental en España): atiende consultas 24/7 y agenda valoraciones directo en calendario. Entre Divas (salón de uñas y belleza): filtra preguntas frecuentes y agenda citas en automático sin saturar recepción.'),
+  ('agent_sombra_ok', '0'),
+  ('call_minutes', '15');

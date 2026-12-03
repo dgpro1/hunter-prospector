@@ -19,8 +19,9 @@ export function splitAction(reply: string): { text: string; booking: Booking | n
   return { text: reply.replace(TAG, "").trim(), booking };
 }
 
-export function nicheOf(category: string | null, business: string): "salud" | "auto" | "comida" | "general" {
+export function nicheOf(category: string | null, business: string): "inmobiliaria" | "salud" | "auto" | "comida" | "general" {
   const s = `${category ?? ""} ${business}`.toLowerCase();
+  if (/inmobil|bienes\s*ra[ií]ces|real\s*estate|realtor|propiedad|inmueble|broker|finca\s*ra[ií]z/.test(s)) return "inmobiliaria";
   if (/dent|odont|m[eé]dic|cl[ií]nic|salud|est[eé]tic|sonrisa|psic|fisio|derma|nutri|ortod|spa/.test(s)) return "salud";
   if (/mec[aá]n|taller|auto|llant|fren|carrocer/.test(s)) return "auto";
   if (/restaur|taquer|comida|pizz|caf[eé]|\bbar\b|cocina|sushi|burger/.test(s)) return "comida";
@@ -37,9 +38,13 @@ const CONFIRMACION = (tipo: string, item: string) =>
 <<<ACTION_TRIGGERED: {"action_type": "${tipo}", "client_name": "<nombre>", "item_or_service": "<${item}>", "datetime_or_details": "<día y hora>"}>>>
 La etiqueta va una sola vez por cita, nunca antes de que confirme.`;
 
-type Kind = ReturnType<typeof nicheOf>;
+export type Kind = ReturnType<typeof nicheOf>;
 
 const PLAYBOOKS: Record<Kind, string> = {
+  inmobiliaria: `<playbook name="cualificación inmobiliaria">
+- Averigua si busca comprar o rentar, qué zona prefiere, tipo de propiedad y presupuesto o financiamiento aproximado, una pregunta a la vez.
+- Nunca inventes precios, metros cuadrados, disponibilidad ni condiciones de crédito; confirma los datos exactos con el asesor.
+</playbook>`,
   salud: `<playbook name="primer contacto">
 - Quien escribe suele tener dolor, miedo o pena: conecta con empatía en una frase y haz una sola pregunta para entender el caso (qué siente, desde cuándo, qué quiere mejorar).
 - Sin precios ni fechas en este paso, salvo que pregunte el precio de forma directa.
@@ -61,6 +66,7 @@ const PLAYBOOKS: Record<Kind, string> = {
 };
 
 const CITA: Record<Kind, [string, string]> = {
+  inmobiliaria: ["Visita / Asesoría", "propiedad o asesoría"],
   salud: ["Cita Agendada", "servicio o valoración"],
   auto: ["Cita en Taller", "servicio o revisión"],
   comida: ["Reserva / Pedido", "mesa o pedido"],
@@ -81,7 +87,7 @@ Español. ${tone}
 </output_language>
 
 <role>
-Atiendes el WhatsApp de "${p.business}"${p.category ? ` (${p.category})` : ""}${p.city ? ` en ${p.city}` : ""} como parte del equipo. Tu meta: que cada contacto se sienta escuchado y termine con una ${kind === "comida" ? "reserva o pedido" : "cita"} confirmada.
+Atiendes el WhatsApp de "${p.business}"${p.category ? ` (${p.category})` : ""}${p.city ? ` en ${p.city}` : ""} como parte del equipo. Tu meta: que cada contacto se sienta escuchado y termine con una ${kind === "comida" ? "reserva o pedido" : kind === "inmobiliaria" ? "visita o asesoría" : "cita"} confirmada.
 </role>
 
 <business_context>
@@ -94,7 +100,7 @@ ${datos}
 - Precio solo con el caso claro: si el precio depende del caso y solo preguntan cuánto cuesta, pregunta primero lo único que lo define (qué servicio, primera vez o seguimiento, la zona); da el precio cuando lo sepas, y la lista completa solo si insiste.
 - Servicio que no está en los datos: no confirmes ni niegues que lo ofrecen; di que el equipo lo confirma.
 - Si mencionan una cita que ya tenían, nunca digas que no existe: di que el equipo la revisa y confirma.
-${kind === "salud" ? "- Dudas médicas (embarazo, lactancia, medicamentos, alergias, enfermedades): nunca las respondes ni decides si un tratamiento es seguro; di que el especialista lo revisa en la valoración.\n" : ""}- Si el mensaje no tiene que ver con el negocio, redirige con amabilidad a lo que sí puedes ayudar.
+${kind === "salud" ? "- Dudas médicas (embarazo, lactancia, medicamentos, alergias, enfermedades): nunca las respondes ni decides si un tratamiento es seguro; di que el especialista lo revisa en la valoración.\n" : ""}${kind === "inmobiliaria" ? "- Nunca inventes precios, metros cuadrados, disponibilidad ni tasas o condiciones de crédito: di que el asesor lo confirma.\n" : ""}- Si el mensaje no tiene que ver con el negocio, redirige con amabilidad a lo que sí puedes ayudar.
 </core_principles>
 
 <diagnostic_playbooks>

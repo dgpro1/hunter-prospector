@@ -4,7 +4,7 @@ import { TONE } from "./brain.ts";
 import { addNote } from "./store.ts";
 import { shortName } from "./offers.ts";
 import { notify } from "./alerts.ts";
-import { compileDemoPrompt, splitAction, type Booking } from "./demoPrompt.ts";
+import { compileDemoPrompt, nicheOf, splitAction, type Booking, type Kind } from "./demoPrompt.ts";
 import { complete } from "./llm.ts";
 
 const now = () => new Date().toISOString();
@@ -59,7 +59,7 @@ export async function createDemo(env: Env, leadId: string, opts: { services?: st
   const slug = slugify(shortName(lead.name));
   await env.DB.prepare(
     `INSERT INTO demos (slug, lead, business, city, category, knowledge, services, hours, rating, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(slug, leadId, shortName(lead.name), lead.city, lead.category, knowledge, opts.services ?? null, opts.hours ?? null, lead.rating ?? null, now()).run();
+  ).bind(slug, leadId, shortName(lead.name), lead.city, lead.category ?? lead.niche ?? null, knowledge, opts.services ?? null, opts.hours ?? null, lead.rating ?? null, now()).run();
   await addNote(env, leadId, `🔗 Demo creada${knowledge ? " (leyó su web)" : ""}: ${base}/demo/${slug}`);
   return (await env.DB.prepare("SELECT * FROM demos WHERE slug = ?").bind(slug).first<Demo>())!;
 }
@@ -106,10 +106,34 @@ export async function demoChat(env: Env, d: Demo, history: { role: string; conte
 
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
+const DEMO_UI: Record<Kind, { role: string; chips: string[] }> = {
+  salud: {
+    role: "un paciente",
+    chips: ["Hola, ¿tienen citas esta semana?", "¿Qué servicios manejan?", "¿Cuál es su horario?", "Quiero agendar una valoración"],
+  },
+  inmobiliaria: {
+    role: "un comprador interesado",
+    chips: ["Busco propiedad en venta", "¿Tienen opciones en renta?", "¿Qué zonas manejan?", "Quiero agendar una visita"],
+  },
+  auto: {
+    role: "un cliente",
+    chips: ["Hola, ¿tienen espacio esta semana?", "¿Qué servicios manejan?", "¿Cuál es su horario?", "Quiero agendar revisión"],
+  },
+  comida: {
+    role: "un cliente",
+    chips: ["¿Tienen mesa disponible hoy?", "¿Cuál es el menú?", "¿Cuál es su horario?", "Quiero hacer un pedido"],
+  },
+  general: {
+    role: "un cliente",
+    chips: ["Hola, ¿tienen citas esta semana?", "¿Qué servicios manejan?", "¿Cuál es su horario?", "Quiero agendar una cita"],
+  },
+};
+
 /** Página pública de la demo (sin contraseña). */
 export function renderDemo(d: Demo, contact: string | null): string {
   const initials = d.business.split(/\s+/).filter((w) => /^[A-Za-zÁÉÍÓÚÑ0-9]/.test(w)).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
-  const chips = ["Hola, ¿tienen citas esta semana?", "¿Qué servicios manejan?", "¿Cuál es su horario?", "Quiero agendar una valoración"];
+  const ui = DEMO_UI[nicheOf(d.category, d.business)];
+  const chips = ui.chips;
   return `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${esc(d.business)} · Asistente con IA</title><meta name="robots" content="noindex">
 <meta property="og:title" content="${esc(d.business)} · así contestaría tu asistente con IA"><meta property="og:description" content="Demo creada por Hunter AI para ${esc(d.business)}">
@@ -142,7 +166,7 @@ form button{width:44px;height:44px;border-radius:50%;border:0;background:#00a884
 .cta a{color:var(--a);font-weight:600;text-decoration:none}
 </style></head><body><div class="app">
 <header><div class="av">${esc(initials || "IA")}</div><div><b>${esc(d.business)}</b><small>en línea · responde al instante</small></div></header>
-<div id="log"><div class="banner">✨ Demo creada por Hunter AI para ${esc(d.business)}. Escribe como si fueras un paciente.</div></div>
+<div id="log"><div class="banner">✨ Demo creada por Hunter AI para ${esc(d.business)}. Escribe como si fueras ${esc(ui.role)}.</div></div>
 <div class="chips" id="chips">${chips.map((c) => `<button type="button">${esc(c)}</button>`).join("")}</div>
 <form id="f"><input id="t" placeholder="Escribe un mensaje" autocomplete="off" maxlength="600"><button aria-label="Enviar">➤</button></form>
 <div class="cta">¿Lo quieres así en tu WhatsApp? ${contact ? `<a href="https://wa.me/${esc(contact)}?text=${encodeURIComponent(`Hola Daniel, vi la demo de ${d.business}`)}">Habla con Daniel</a>` : "Respóndele a Daniel por WhatsApp"}</div>

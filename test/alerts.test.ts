@@ -4,6 +4,7 @@ import { linkTelegram, notify } from "../src/alerts.ts";
 
 function env(state: Record<string, string> = {}, token: string | null = "bot-token") {
   const settings: Record<string, string> = { ...state };
+  const alerts: { lead: string; kind: string; text: string }[] = [];
   const DB = {
     prepare(sql: string) {
       return {
@@ -14,7 +15,11 @@ function env(state: Record<string, string> = {}, token: string | null = "bot-tok
               if (sql.includes("FROM leads")) return { name: "Clínica Sonrisa", city: "Bogotá", line: null, label: null };
               return null;
             },
-            async run() { if (sql.includes("INTO settings")) settings[a[0]] = a[1]; return {}; },
+            async run() {
+              if (sql.includes("INTO settings")) settings[a[0]] = a[1];
+              if (sql.includes("INTO alerts")) alerts.push({ lead: String(a[1] ?? ""), kind: String(a[2] ?? ""), text: String(a[3] ?? "") });
+              return {};
+            },
             async all() { return { results: [] }; },
           };
         },
@@ -23,7 +28,7 @@ function env(state: Record<string, string> = {}, token: string | null = "bot-tok
       };
     },
   };
-  return { e: { DB, TELEGRAM_BOT_TOKEN: token ?? undefined, PUBLIC_URL: "https://w" } as any, settings };
+  return { e: { DB, TELEGRAM_BOT_TOKEN: token ?? undefined, PUBLIC_URL: "https://w" } as any, settings, alerts };
 }
 
 function telegram(handler: (url: string, body: any) => Response) {
@@ -88,15 +93,29 @@ test("a bot without webhook still links the last private chat that wrote /start"
   assert.equal(settings.telegram_chat, "42424242");
 });
 
-for (const [kind, icon] of [["demo_abierta", "🔥"], ["demo_chat", "🤖"], ["cita", "📅"]] as const) {
-  test(`the ${kind} alert reaches the linked Telegram chat`, async () => {
-    const { e } = env({ telegram_chat: "123456789" });
+for (const [kind, icon] of [["traspaso", "🙋"], ["agente", "🧠"], ["cita", "📅"]] as const) {
+  test(`the ${kind} alert reaches the linked Telegram chat with /panel#lead link`, async () => {
+    const { e, alerts } = env({ telegram_chat: "123456789" });
     const calls = telegram(() => ok());
     await notify(e, "573001112233", kind, "pasó algo");
     const tg = calls.filter((c) => c.url.includes("api.telegram.org"));
+    assert.equal(alerts.length, 1);
     assert.equal(tg.length, 1);
     assert.equal(tg[0].body.chat_id, "123456789");
     assert.ok(tg[0].body.text.startsWith(`${icon} Clínica Sonrisa (Bogotá): pasó algo`));
+    assert.ok(tg[0].body.text.includes("https://w/panel#lead=573001112233"));
+  });
+}
+
+for (const kind of ["respondio", "demo_abierta", "demo_chat"] as const) {
+  test(`the ${kind} alert goes to the bell only (0 Telegram messages)`, async () => {
+    const { e, alerts } = env({ telegram_chat: "123456789" });
+    const calls = telegram(() => ok());
+    await notify(e, "573001112233", kind, "pasó algo");
+    const tg = calls.filter((c) => c.url.includes("api.telegram.org"));
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].kind, kind);
+    assert.equal(tg.length, 0);
   });
 }
 

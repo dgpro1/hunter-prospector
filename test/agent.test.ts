@@ -12,7 +12,7 @@ function fakeD1() {
   const db = new DatabaseSync(":memory:");
   // schema.sql primero y luego las migraciones, sentencia por sentencia: algunas ALTER dependen
   // de tablas de una migración, y otras repiten columnas que schema.sql ya trae.
-  const files = ["../schema.sql", ...["002_crm", "004_offers", "005_demos", "006_demo_booking", "007_alerts", "008_lines", "011_agent"].map((f) => `../migrations/${f}.sql`)];
+  const files = ["../schema.sql", ...["002_crm", "004_offers", "005_demos", "006_demo_booking", "007_alerts", "008_lines", "011_agent", "017_paso4_agent"].map((f) => `../migrations/${f}.sql`)];
   for (let pass = 0; pass < 2; pass++) {
     for (const f of files) {
       for (const stmt of readFileSync(new URL(f, import.meta.url), "utf8").split(";")) {
@@ -57,7 +57,7 @@ beforeEach(() => {
     calls.push({ url, method: init.method ?? "GET", body });
     const ok = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
     if (url.includes("/appointments/availability")) return ok({ days: [{ date: "2026-11-21", slots: availability.map((s) => ({ start_time: s })) }] });
-    if (url.endsWith("/appointments")) return bookFails ? ok({ detail: "slot taken" }, 409) : ok({ id: "appt-1" }, 201);
+    if (url.endsWith("/appointments")) return bookFails ? ok({ detail: "calendar error" }, 500) : ok({ id: "appt-1" }, 201);
     if (url.includes("/messages")) return ok({ data: crmMessages });
     if (url.includes("/reply")) return ok({ ok: true });
     if (url.includes("openrouter.ai")) return ok({ choices: [{ message: { content: JSON.stringify({ action: "responder", message: "¿Pudiste ver la demo? 🙂", price: false, reason: "seguimiento" }) } }] });
@@ -98,10 +98,10 @@ test("ofrece horarios repartidos y con margen", () => {
   assert.deepEqual(pickSlots(free, AT), ["2026-11-20T20:00:00Z", "2026-11-21T15:00:00Z", "2026-11-21T20:00:00Z"]);
 });
 
-test("sin calendario usa tu horario de 10 a 20 h de Colombia", () => {
+test("cuadrícula auxiliar usa horario de 10 a 18 h de Colombia", () => {
   const g = gridTimes(AT, 1);
   assert.equal(g[0], "2026-11-20T15:00:00.000Z");      // 10:00 Bogotá
-  assert.equal(g.at(-1), "2026-11-21T00:30:00.000Z");  // 19:30 Bogotá
+  assert.equal(g.at(-1), "2026-11-20T22:30:00.000Z");  // 17:30 Bogotá
 });
 
 test("la respuesta rara de la IA se vuelve traspaso, y agendar sin horario válido también", () => {
@@ -137,7 +137,7 @@ test("el prompt escribe los horarios en la hora del negocio y prohíbe precios",
 test("modo sombra: acepta la demo → borrador con link; al aprobarlo se envía y pasa a Demo", async () => {
   const env = makeEnv();
   crmMessages = [msg("assistant", "Apertura", "2026-11-20T10:00:00Z"), msg("user", "Sí, me interesa verla", "2026-11-20T12:00:00Z")];
-  const d = await agentTurn(env, { conversationId: CONV, lead: LEAD, history: crmMessages, text: "Sí, me interesa verla", mode: "sombra",
+  const d = await agentTurn(env, { conversationId: CONV, lead: LEAD, history: crmMessages, text: "Sí, me interesa verla", mode: "sombra", at: AT,
     llm: llmSays({ action: "enviar_demo", message: "¡Genial! Aquí está la de Milenio: {DEMO}", price: false, reason: "aceptó" }) });
   assert.equal(d!.action, "enviar_demo");
   const draft: any = await env.DB.prepare("SELECT * FROM drafts WHERE conversation_id = ?").bind(CONV).first();
@@ -145,7 +145,7 @@ test("modo sombra: acepta la demo → borrador con link; al aprobarlo se envía 
   assert.match(draft.text, /^¡Genial! Aquí está la de Milenio: https:\/\/cazador\.test\/demo\/clinica-dental-milenio-/);
   assert.equal(calls.filter((c) => c.url.includes("/reply")).length, 0, "en sombra no envía nada solo");
 
-  assert.equal(await sendDraft(env, draft, draft.text), true);
+  assert.equal(await sendDraft(env, draft, draft.text, AT), true);
   assert.equal(calls.filter((c) => c.url.includes("/reply")).length, 1);
   const st: any = await env.DB.prepare("SELECT * FROM agent_state WHERE conversation_id = ?").bind(CONV).first();
   assert.equal(st.stage, "demo_enviada");
@@ -156,10 +156,10 @@ test("modo sombra: acepta la demo → borrador con link; al aprobarlo se envía 
 test("agendar crea la cita en el CRM antes de confirmar por chat", async () => {
   const env = makeEnv();
   crmMessages = [msg("assistant", "Apertura", "2026-11-20T10:00:00Z"), msg("user", "El sábado a las 10 me sirve", "2026-11-20T12:00:00Z")];
-  await agentTurn(env, { conversationId: CONV, lead: LEAD, history: crmMessages, text: "El sábado a las 10 me sirve", mode: "sombra",
+  await agentTurn(env, { conversationId: CONV, lead: LEAD, history: crmMessages, text: "El sábado a las 10 me sirve", mode: "sombra", at: AT,
     llm: llmSays({ action: "agendar", message: "Listo, quedamos el sábado a las 10 🙌", slot: 1, price: false, reason: "eligió" }) });
   const draft: any = await env.DB.prepare("SELECT * FROM drafts WHERE conversation_id = ?").bind(CONV).first();
-  assert.equal(await sendDraft(env, draft, draft.text), true);
+  assert.equal(await sendDraft(env, draft, draft.text, AT), true);
   const order = calls.filter((c) => c.method === "POST").map((c) => c.url.split("/").pop());
   assert.deepEqual(order.slice(-2), ["appointments", "reply"]);
   const booking = calls.find((c) => c.url.endsWith("/appointments"))!;
@@ -173,10 +173,10 @@ test("si el calendario no deja agendar, no promete nada y te pasa el chat", asyn
   const env = makeEnv();
   bookFails = true;
   crmMessages = [msg("assistant", "Apertura", "2026-11-20T10:00:00Z"), msg("user", "la primera opción", "2026-11-20T12:00:00Z")];
-  await agentTurn(env, { conversationId: CONV, lead: LEAD, history: crmMessages, text: "la primera opción", mode: "sombra",
+  await agentTurn(env, { conversationId: CONV, lead: LEAD, history: crmMessages, text: "la primera opción", mode: "sombra", at: AT,
     llm: llmSays({ action: "agendar", message: "Listo, quedamos", slot: 1, price: false, reason: "eligió" }) });
   const draft: any = await env.DB.prepare("SELECT * FROM drafts WHERE conversation_id = ? AND action = 'agendar'").bind(CONV).first();
-  assert.equal(await sendDraft(env, draft, draft.text), false);
+  assert.equal(await sendDraft(env, draft, draft.text, AT), false);
   assert.equal(calls.filter((c) => c.url.includes("/reply")).length, 0);
   const st: any = await env.DB.prepare("SELECT stage, handoff_reason FROM agent_state WHERE conversation_id = ?").bind(CONV).first();
   assert.equal(st.stage, "traspaso");
@@ -197,7 +197,7 @@ test("automático: sale con pausa humana y no pisa a Daniel si escribió", async
   const env = makeEnv();
   env.DB.raw.prepare("UPDATE settings SET value = 'auto' WHERE key = 'agent_mode'").run();
   crmMessages = [msg("assistant", "Apertura", "2026-11-20T10:00:00Z"), msg("user", "¿Qué hace exactamente?", "2026-11-20T12:00:00Z")];
-  await agentTurn(env, { conversationId: CONV, lead: LEAD, history: crmMessages, text: "¿Qué hace exactamente?", mode: "auto",
+  await agentTurn(env, { conversationId: CONV, lead: LEAD, history: crmMessages, text: "¿Qué hace exactamente?", mode: "auto", at: AT,
     llm: llmSays({ action: "responder", message: "Contesta a tus pacientes al instante y agenda solo. ¿Te muestro cómo se vería en Milenio?", price: false, reason: "duda" }) });
   const draft: any = await env.DB.prepare("SELECT * FROM drafts WHERE conversation_id = ?").bind(CONV).first();
   assert.equal(draft.status, "programado");
@@ -205,7 +205,7 @@ test("automático: sale con pausa humana y no pisa a Daniel si escribió", async
   assert.ok(wait >= 60_000 && wait <= 240_000, `pausa ${wait}`);
 
   // Antes de que salga, Daniel escribe desde su teléfono
-  crmMessages.push(msg("assistant", "Hola, soy Daniel, te marco en 5", new Date().toISOString()));
+  crmMessages.push(msg("assistant", "Hola, soy Daniel, te marco en 5", new Date(AT.getTime() + 30_000).toISOString()));
   const r = await agentCron(env, new Date(Date.parse(draft.send_at) + 1000));
   assert.match(r, /0 enviados/);
   assert.equal(calls.filter((c) => c.url.includes("/reply")).length, 0);

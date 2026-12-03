@@ -1,11 +1,11 @@
 // Hunter Prospector · worker v1 (Canal 2: tú escribes desde el anuncio, el worker toma el relevo).
 import { type Env, holdForWorker, messages, moveStage, reply, verifySignature } from "./crm.ts";
-import { analyze, classify, draft, looksAutomatic, pickBranch, TONE } from "./brain.ts";
+import { analyze, classify, detectAutoType, draft, pickBranch, TONE } from "./brain.ts";
 import { colorFor, prospectingStart, responseMinutes } from "./timer.ts";
 import APP from "./app.html";
 import { api } from "./api.ts";
-import { notify } from "./alerts.ts";
-import { lineLabel } from "./lines.ts";
+import { dailyPulse, notify } from "./alerts.ts";
+import { lineLabel, triggerLineShield } from "./lines.ts";
 import { accessCheck } from "./access.ts";
 import { sendTest, verifySent } from "./auto.ts";
 import { watchLines } from "./linewatch.ts";
@@ -14,13 +14,14 @@ import { demoChat, getDemo, renderDemo, trackView } from "./demo.ts";
 import { addNote, leadForChat, setStage } from "./store.ts";
 import { renderChat, renderQueue, renderSim } from "./views.ts";
 import { fillToday, rewriteOpeners, getQuota, importLeads, markLead, parseHunt, setQuota, today } from "./leads.ts";
-import { PAISES, runHunt } from "./hunt.ts";
+import { autoHunt, PAISES, runHunt } from "./hunt.ts";
 import { generateOne, runOrder, panelRoute as websPanel, publicRoute as webPublic } from "./webdemos.ts";
-import { sendErrorText, sendFirst, sendReady, setSetting, setting, tick } from "./auto.ts";
+import { auditDeliveries, sendErrorText, sendFirst, sendReady, setSetting, setting, tick } from "./auto.ts";
 import type { Msg } from "./timer.ts";
-import { agentCron, agentMode, agentTurn, decide, openRouter, sendDraft, callSlots, type AgentStage } from "./agent.ts";
+import { agentCases, agentCron, agentMode, agentTurn, callMinutes, decide, openRouter, sendDraft, callSlots, type AgentStage } from "./agent.ts";
 import { humanDuration } from "./timer.ts";
 import { complete } from "./llm.ts";
+import { addDncBoth, enqueueWebhookDebounce, inspectInboundMedia, isBlockedDnc, processPendingWebhooks, retryWebhookFailures } from "./webhook.ts";
 
 const now = () => new Date().toISOString();
 const WEBS_CRON = "*/3 * * * *";
@@ -57,6 +58,12 @@ export default {
       ctx.waitUntil(verifySent(env).catch((e) => console.error("verify_sent", e)));
       // Agente Cerrador: lo programado que ya toca y los seguimientos del día 1, 3 y 7.
       ctx.waitUntil(agentCron(env).then((r) => console.log("agent", r)).catch((e) => console.error("agent", e)));
+      // Paso 0: auto-cacería cuando cola < 60 (máx. 1 cada 30 min, 4/día).
+      ctx.waitUntil(autoHunt(env).then((r) => console.log("auto_hunt", r)).catch((e) => console.error("auto_hunt", e)));
+      // Paso 2: auditoría de entregas cada 60 min por línea QR.
+      ctx.waitUntil(auditDeliveries(env).then((r) => console.log("audit_deliveries", r)).catch((e) => console.error("audit_deliveries", e)));
+      // Paso 3: reintento de webhooks fallidos (máx. 2 veces cada 3 min).
+      ctx.waitUntil(retryWebhookFailures(env, handleReply).then((n) => n && console.log("wh_retry", n)).catch((e) => console.error("wh_retry", e)));
       ctx.waitUntil((async () => {
         const order = await runOrder(env);
         if (order) return console.log("webdemo", order);   // traer altas ya gasta su vuelta
@@ -70,8 +77,11 @@ export default {
       const h = await env.DB.prepare("SELECT id FROM hunts WHERE status = 'pendiente' ORDER BY created_at LIMIT 1").first<{ id: string }>();
       if (h) await runHunt(env, h.id);
     })().catch((e) => console.error("hunt", e)));
+    // Paso 3: webhooks cuya ventana de debounce (20 s) ya venció.
+    ctx.waitUntil(processPendingWebhooks(env, handleReply).then((n) => n && console.log("wh_pending", n)).catch((e) => console.error("wh_pending", e)));
     ctx.waitUntil(tick(env).then((r) => console.log("tick", r)).catch((e) => console.error("tick", e)));
     ctx.waitUntil(accessCheck(env).catch((e) => console.error("access", e)));
+    ctx.waitUntil(dailyPulse(env).catch((e) => console.error("pulse", e)));
     ctx.waitUntil(sendTest(env).then((r) => r && console.log("send_test", r)).catch((e) => console.error("send_test", e)));
   },
 };
@@ -87,8 +97,8 @@ async function webhook(req: Request, env: Env, ctx: ExecutionContext): Promise<R
   // Entrega al menos una vez: cada aviso se procesa una sola vez.
   const fresh = await env.DB.prepare("INSERT OR IGNORE INTO events (id, received_at) VALUES (?, ?)").bind(event.id, now()).run();
   if (!fresh.meta.changes) return new Response("repetido");
-  // Respondemos rápido al CRM y trabajamos en segundo plano.
-  ctx.waitUntil(handleReply(env, event.data).catch((e) => console.error("handleReply", e)));
+  // Debounce 20 s en D1 para agrupar globos seguidos del mismo chat.
+  ctx.waitUntil(enqueueWebhookDebounce(env, event.data).catch((e) => console.error("wh_enqueue", e)));
   return new Response("ok");
 }
 
@@ -130,33 +140,52 @@ async function reanalyze(env: Env): Promise<void> {
 
 async function handleReply(env: Env, data: any): Promise<void> {
   const conversationId: string = data.conversation_id;
-  const blocked = await env.DB.prepare("SELECT 1 FROM do_not_contact WHERE key = ?").bind(data.contact_id ?? conversationId).first();
-  if (blocked) return;
+  if (await isBlockedDnc(env, [data.contact_id, conversationId])) return;
 
   const history = await messages(env, conversationId);
   const start = prospectingStart(history);
   const known = await env.DB.prepare("SELECT * FROM prospects WHERE conversation_id = ?").bind(conversationId).first<any>();
   if (!start && !known) return; // chat normal (te escribió el negocio primero): no es prospección
 
+  const lead0 = await leadForChat(env, data);
+  if (await isBlockedDnc(env, [data.contact_id, conversationId, lead0])) return;
+
   const firstOut = known?.first_out_at ?? start?.firstOut ?? null;
-  const content = String(data.content ?? "");
+  const rawContent = String(data.content ?? "");
   // El mensaje que llegó, dentro del historial del CRM (el último del negocio con ese texto).
-  const inbound = [...history].reverse().find((m) => m.role === "user" && (m.kind ?? "message") === "message" && m.content === content)
+  const inbound = [...history].reverse().find((m) => m.role === "user" && (m.kind ?? "message") === "message" && m.content === rawContent)
     ?? [...history].reverse().find((m) => m.role === "user");
+
+  const media = inspectInboundMedia(data, inbound);
+  if (media.isAudio && !media.hasText) {
+    if (!known) await holdForWorker(env, conversationId).catch(() => {});
+    await env.DB.prepare(
+      `INSERT INTO agent_state (conversation_id, lead, stage, handoff_reason, last_in_at, created_at, updated_at)
+       VALUES (?1, ?2, 'traspaso', 'audio sin transcripción', ?3, ?3, ?3)
+       ON CONFLICT(conversation_id) DO UPDATE SET stage = 'traspaso', handoff_reason = 'audio sin transcripción', updated_at = ?3`,
+    ).bind(conversationId, lead0, now()).run().catch(() => {});
+    await addNote(env, lead0, "🎙️ Envió un audio sin transcripción — traspaso directo a Telegram");
+    await notify(env, lead0, "traspaso", "🎙️ Envió un audio sin transcripción — revísalo en el CRM");
+    return;
+  }
+
+  const content = media.text || rawContent;
   const inAt: string = inbound?.created_at ?? data.created_at ?? now();
   const lastOurs = [...history].reverse().find((m) => m.role !== "user" && (m.kind ?? "message") === "message" && m.created_at <= inAt);
   const secs = lastOurs ? (Date.parse(inAt) - Date.parse(lastOurs.created_at)) / 1000 : null;
   const analysis = await analyze(env, history, content, secs);
-  const lead0 = await leadForChat(env, data);
   if (analysis.auto) {
-    await env.DB.prepare("INSERT OR IGNORE INTO auto_messages (conversation_id, created_at, content) VALUES (?, ?, ?)").bind(conversationId, inAt, content.slice(0, 500)).run();
+    await env.DB.prepare("INSERT OR IGNORE INTO auto_messages (conversation_id, created_at, content, auto_type) VALUES (?, ?, ?, ?)")
+      .bind(conversationId, inAt, content.slice(0, 500), analysis.autoType ?? "bienvenida").run();
   }
-  // Los automáticos anteriores que se reconocen solos (bienvenida a los segundos, ausencias) también se marcan.
+  // Los automáticos anteriores que se reconocen solos (menú 1/2/3, bienvenida, ausencias) también se marcan.
   for (const [i, m] of history.entries()) {
     if (m.role !== "user" || (m.kind ?? "message") !== "message") continue;
     const ours = [...history.slice(0, i)].reverse().find((o) => o.role !== "user" && (o.kind ?? "message") === "message");
-    if (looksAutomatic(m.content, ours ? (Date.parse(m.created_at) - Date.parse(ours.created_at)) / 1000 : null)) {
-      await env.DB.prepare("INSERT OR IGNORE INTO auto_messages (conversation_id, created_at, content) VALUES (?, ?, ?)").bind(conversationId, m.created_at, String(m.content).slice(0, 500)).run();
+    const pastType = detectAutoType(m.content, ours ? (Date.parse(m.created_at) - Date.parse(ours.created_at)) / 1000 : null);
+    if (pastType) {
+      await env.DB.prepare("INSERT OR IGNORE INTO auto_messages (conversation_id, created_at, content, auto_type) VALUES (?, ?, ?, ?)")
+        .bind(conversationId, m.created_at, String(m.content).slice(0, 500), pastType).run();
     }
   }
   const autoRows = await env.DB.prepare("SELECT created_at FROM auto_messages WHERE conversation_id = ?").bind(conversationId).all<{ created_at: string }>();
@@ -165,7 +194,7 @@ async function handleReply(env: Env, data: any): Promise<void> {
   const firstHuman = history.find((m, i) => {
     if (m.role !== "user" || (m.kind ?? "message") !== "message" || autoTimes.includes(m.created_at)) return false;
     const ours = [...history.slice(0, i)].reverse().find((o) => o.role !== "user" && (o.kind ?? "message") === "message");
-    return !looksAutomatic(m.content, ours ? (Date.parse(m.created_at) - Date.parse(ours.created_at)) / 1000 : null);
+    return !detectAutoType(m.content, ours ? (Date.parse(m.created_at) - Date.parse(ours.created_at)) / 1000 : null);
   })?.created_at ?? null;
   const firstIn = known?.first_in_at ?? (analysis.auto ? null : firstHuman ?? inAt);
   const isFirstReply = !analysis.auto && !known?.first_in_at;
@@ -175,10 +204,11 @@ async function handleReply(env: Env, data: any): Promise<void> {
   const branch = analysis.auto ? "automatico" : pickBranch({ isFirstReply, color: color ?? "verde", who, intent });
 
   if (analysis.auto) {
-    await addNote(env, lead0, `🤖 Respuesta automática de WhatsApp Business: “${content.slice(0, 140)}”. Todavía no contesta una persona.`);
+    await addNote(env, lead0, `🤖 Respuesta automática (${analysis.autoType ?? "auto"}): “${content.slice(0, 140)}”. Todavía no contesta una persona.`);
   }
   if (!known) await holdForWorker(env, conversationId);
 
+  const prospectStatus = intent === "no_interesa" || intent === "hostil_spam" ? "no_contactar" : "activo";
   await env.DB.prepare(
     `INSERT INTO prospects (conversation_id, number, contact_id, contact_name, origin, first_out_at, first_in_at, response_minutes, color, who_replied, branch, status, updated_at)
      VALUES (?1, ?2, ?3, ?4, 'anuncio', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -190,7 +220,7 @@ async function handleReply(env: Env, data: any): Promise<void> {
        branch = excluded.branch, status = excluded.status, updated_at = excluded.updated_at`,
   ).bind(
     conversationId, data.number ?? null, data.contact_id ?? null, data.contact_name ?? null,
-    firstOut, firstIn, minutes, color, who, branch, intent === "no_interesa" ? "no_contactar" : "activo", now(),
+    firstOut, firstIn, minutes, color, who, branch, prospectStatus, now(),
   ).run();
 
   // CRM: la respuesta queda en la ficha del prospecto.
@@ -208,22 +238,46 @@ async function handleReply(env: Env, data: any): Promise<void> {
     `UPDATE leads SET color = COALESCE(color, ?), response_minutes = COALESCE(response_minutes, ?), replied_at = COALESCE(replied_at, ?),
        who_replied = CASE WHEN ? = 'desconocido' THEN who_replied ELSE ? END, updated_at = ? WHERE phone = ?`,
   ).bind(color, minutes, firstIn, who, who, now(), lead).run();
-  if (isFirstReply) {
-    await addNote(env, lead, `Respondió${minutes !== null ? ` en ${humanDuration(minutes)}` : ""}: “${String(data.content ?? "").slice(0, 140)}”`);
-    await notify(env, lead, "respondio", `respondió${minutes !== null ? ` en ${humanDuration(minutes)}` : ""}: “${String(data.content ?? "").slice(0, 120)}”`);
+
+  // Paso 3: si es automático (menu_bot, bienvenida, ausencia), solo anota y corta sin llamar LLM.
+  if (analysis.auto) return;
+
+  if (intent === "hostil_spam") {
+    await addDncBoth(env, [lead, data.contact_id, conversationId], "hostil/spam", now());
+    await env.DB.prepare("UPDATE leads SET discard_reason = 'hostil_spam', updated_at = ? WHERE phone = ?").bind(now(), lead).run();
+    await setStage(env, lead, "perdido", "hostil/spam");
+    await moveStage(env, conversationId, "perdido").catch(() => {});
+    await env.DB.prepare("UPDATE agent_state SET stage = 'cerrado', handoff_reason = 'hostil_spam', updated_at = ? WHERE conversation_id = ?")
+      .bind(now(), conversationId).run().catch(() => {});
+    const lineRow = await env.DB.prepare("SELECT line FROM leads WHERE phone = ?").bind(lead).first<{ line: string | null }>();
+    if (lineRow?.line) await triggerLineShield(env, lineRow.line, "respuesta hostil/spam", 48, 0.5);
+    return;
   }
-  if (intent === "no_interesa") await setStage(env, lead, "perdido", "dijo que no le interesa");
-  else if (!analysis.auto) {
-    const cur = await env.DB.prepare("SELECT stage FROM leads WHERE phone = ?").bind(lead).first<{ stage: string }>();
-    if (cur && ["nuevo", "contactado"].includes(cur.stage)) await setStage(env, lead, "respondio");
+
+  if (isFirstReply && intent !== "no_interesa") {
+    await addNote(env, lead, `Respondió${minutes !== null ? ` en ${humanDuration(minutes)}` : ""}: “${content.slice(0, 140)}”`);
+    await notify(env, lead, "respondio", `respondió${minutes !== null ? ` en ${humanDuration(minutes)}` : ""}: “${content.slice(0, 120)}”`);
   }
 
   if (intent === "no_interesa") {
-    await env.DB.prepare("INSERT OR IGNORE INTO do_not_contact (key, reason, created_at) VALUES (?, ?, ?)")
-      .bind(data.contact_id ?? conversationId, "dijo que no le interesa", now()).run();
+    await addDncBoth(env, [lead, data.contact_id, conversationId], "dijo que no le interesa", now());
+    await env.DB.prepare("UPDATE leads SET discard_reason = 'no_interesa', updated_at = ? WHERE phone = ?").bind(now(), lead).run();
+    await setStage(env, lead, "perdido", "dijo que no le interesa");
     await moveStage(env, conversationId, "perdido").catch(() => {});
-  } else if (isFirstReply) {
-    await moveStage(env, conversationId, "respondio").catch(() => {});
+  } else {
+    const cur = await env.DB.prepare("SELECT stage FROM leads WHERE phone = ?").bind(lead).first<{ stage: string }>();
+    if (cur && ["nuevo", "contactado"].includes(cur.stage)) await setStage(env, lead, "respondio");
+    if (isFirstReply) await moveStage(env, conversationId, "respondio").catch(() => {});
+  }
+
+  if (intent === "derivacion") {
+    await env.DB.prepare(
+      `INSERT INTO agent_state (conversation_id, lead, stage, handoff_reason, last_in_at, created_at, updated_at)
+       VALUES (?1, ?2, 'traspaso', 'derivó a otro contacto', ?3, ?3, ?3)
+       ON CONFLICT(conversation_id) DO UPDATE SET stage = 'traspaso', handoff_reason = 'derivó a otro contacto', updated_at = ?3`,
+    ).bind(conversationId, lead, now()).run().catch(() => {});
+    await notify(env, lead, "traspaso", `📇 Derivó a otro contacto: “${content.slice(0, 120)}”`);
+    return;
   }
 
   // Agente Cerrador: desde la primera respuesta de una persona, el agente lleva la conversación.
@@ -231,10 +285,10 @@ async function handleReply(env: Env, data: any): Promise<void> {
   if (mode !== "apagado") {
     if (intent === "no_interesa") {
       await env.DB.prepare("UPDATE agent_state SET stage = 'cerrado', updated_at = ? WHERE conversation_id = ?").bind(now(), conversationId).run();
-    } else if (!analysis.auto) {
-      await agentTurn(env, { conversationId, lead, history, text: content, summary: analysis.summary, autoTimes, mode });
       return;
     }
+    await agentTurn(env, { conversationId, lead, history, text: content, summary: analysis.summary, autoTimes, mode });
+    return;
   }
 
   const text = await draft(env, { branch, history, contactName: data.contact_name ?? null, firstOut, minutes, phone: lead, autoTimes, summary: analysis.summary });
@@ -484,7 +538,7 @@ async function simulateAgent(req: Request, env: Env): Promise<Response> {
     const d = await decide(openRouter(env), {
       business: String(body?.business ?? "Clínica Dental Ejemplo"), phone, stage, demoUrl: body?.demo ? `${env.PUBLIC_URL}/demo/ejemplo` : null,
       demoViewed: Boolean(body?.demoViewed), slots, followup: Number.isInteger(body?.followup) ? body.followup : null, priceAsks: Number(body?.priceAsks ?? 0),
-      cases: (await setting(env, "agent_cases")) ?? "",
+      cases: await agentCases(env), callMinutes: await callMinutes(env),
     }, history);
     return Response.json({ ...d, slots, slotsFrom: source });
   } catch (e) {

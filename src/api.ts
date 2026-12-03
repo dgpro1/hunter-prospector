@@ -11,7 +11,7 @@ import { createDemo } from "./demo.ts";
 import { listLines, renameLine } from "./lines.ts";
 import { linkTelegram, listAlerts, markSeen } from "./alerts.ts";
 import { pushAll, saveSubscription, vapidPublic } from "./push.ts";
-import { agentMode } from "./agent.ts";
+import { agentCases, agentMode, returnToAgent, SOMBRA_TARGET } from "./agent.ts";
 
 const now = () => new Date().toISOString();
 const BOG = "'-5 hours'"; // Bogotá no tiene horario de verano
@@ -88,10 +88,26 @@ export async function api(req: Request, url: URL, env: Env): Promise<Response> {
       return json({ demo: d, url: `${url.origin}/demo/${d.slug}`, ...(await leadDetail(env, dm[1])) });
     } catch (e) { return json({ error: String(e) }, 400); }
   }
+  const ar = path.match(/^\/lead\/([\w-]+)\/agent-resume$/);
+  if (ar && req.method === "POST") {
+    const st = await returnToAgent(env, ar[1]);
+    if (!st) return json({ error: "Este chat no tiene estado de agente todavía" }, 404);
+    return json({ ok: true, ...(await leadDetail(env, ar[1])) });
+  }
   if (path === "/settings" && req.method === "POST") {
     const b: any = await req.json().catch(() => ({}));
     if ("agent_mode" in b) {
       const mode = ["apagado", "sombra", "auto"].includes(b.agent_mode) ? b.agent_mode : "apagado";
+      if (mode === "auto") {
+        const sombraCount = Number(await setting(env, "agent_sombra_ok")) || 0;
+        if (sombraCount < SOMBRA_TARGET && !b.force) {
+          return json({
+            error: `Antes de pasar a Automático aprueba al menos ${SOMBRA_TARGET} respuestas en Sombra (${sombraCount}/${SOMBRA_TARGET}).`,
+            sombraCount,
+            sombraTarget: SOMBRA_TARGET,
+          }, 400);
+        }
+      }
       await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('agent_mode', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(mode).run();
     }
     if ("agent_cases" in b) {
@@ -190,8 +206,9 @@ async function leads(env: Env) {
   const r = await env.DB.prepare(
     `SELECT l.phone, l.name, l.city, l.niche, l.rating, l.stage, l.origin, l.color, l.value, l.next_at, l.next_text, l.status, l.sent_at,
             l.replied_at, l.response_minutes, l.variant, l.conversation_id, l.updated_at, d.views AS demo_views, d.messages AS demo_messages,
-            l.line, li.label AS line_label
-     FROM leads l LEFT JOIN demos d ON d.lead = l.phone LEFT JOIN lines li ON li.number = l.line WHERE l.status != 'descartado' ORDER BY l.updated_at DESC LIMIT 1500`,
+            l.line, li.label AS line_label, ag.stage AS agent_stage, ag.handoff_reason
+     FROM leads l LEFT JOIN demos d ON d.lead = l.phone LEFT JOIN lines li ON li.number = l.line LEFT JOIN agent_state ag ON ag.conversation_id = l.conversation_id
+     WHERE l.status != 'descartado' ORDER BY l.updated_at DESC LIMIT 1500`,
   ).all();
   return r.results ?? [];
 }
@@ -204,7 +221,10 @@ async function leadDetail(env: Env, id: string) {
     ? await env.DB.prepare("SELECT * FROM drafts WHERE conversation_id = ? AND status = 'pendiente' ORDER BY created_at DESC").bind(lead.conversation_id).first()
     : null;
   const demo = await env.DB.prepare("SELECT slug, views, messages, last_view_at, services, hours, knowledge IS NOT NULL AS has_web FROM demos WHERE lead = ?").bind(id).first();
-  return { lead, notes: notes.results ?? [], draft, demo };
+  const agent = lead.conversation_id
+    ? await env.DB.prepare("SELECT * FROM agent_state WHERE conversation_id = ?").bind(lead.conversation_id).first()
+    : await env.DB.prepare("SELECT * FROM agent_state WHERE lead = ?").bind(id).first();
+  return { lead, notes: notes.results ?? [], draft, demo, agent };
 }
 
 async function updateLead(req: Request, env: Env, id: string): Promise<Response> {
@@ -246,5 +266,13 @@ async function agentSummary(env: Env) {
   const r = await env.DB.prepare("SELECT stage, COUNT(*) n FROM agent_state GROUP BY stage").all<{ stage: string; n: number }>();
   const by = Object.fromEntries((r.results ?? []).map((x) => [x.stage, x.n]));
   const pending = await env.DB.prepare("SELECT COUNT(*) n FROM drafts WHERE status = 'pendiente' AND action IS NOT NULL").first<{ n: number }>();
-  return { mode: await agentMode(env), cases: (await setting(env, "agent_cases")) || "", stages: by, pending: pending?.n ?? 0 };
+  const sombraCount = Number(await setting(env, "agent_sombra_ok")) || 0;
+  return {
+    mode: await agentMode(env),
+    cases: await agentCases(env),
+    stages: by,
+    pending: pending?.n ?? 0,
+    sombraCount,
+    sombraTarget: SOMBRA_TARGET,
+  };
 }
